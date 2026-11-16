@@ -179,7 +179,7 @@ Machine: Windows 11, 8 physical / 16 logical cores, Python 3.12.10, PyTorch 2.5.
 python -m venv venv
 venv\Scripts\python.exe -m pip install -r requirements.txt
 
-venv\Scripts\python.exe -m pytest tests -q                       # 22 tests
+venv\Scripts\python.exe -m pytest tests -q                       # 36 tests
 venv\Scripts\python.exe scripts/build_and_train.py                # builds + trains, ~1-2 min
 venv\Scripts\python.exe scripts/measure_ndcg_and_compute.py        # NDCG + compute reduction
 venv\Scripts\python.exe scripts/run_shadow_diff_benchmark.py       # 250,000-request replay, ~8 min
@@ -189,7 +189,127 @@ cd serving
 javac -d out src/main/java/feedranking/*.java src/test/java/feedranking/*.java
 java -cp out feedranking.AllTests ../export            # 15 checks
 java -cp out feedranking.BenchmarkMain 8 ../export      # p99/QPS at 8 threads, 10s
+cd ..
+
+# the query-conditioned search extension (same venv)
+venv\Scripts\python.exe scripts/build_and_train_search.py             # builds + trains, ~7 min
+venv\Scripts\python.exe scripts/measure_search_ndcg_and_compute.py     # NDCG + compute reduction
+venv\Scripts\python.exe scripts/run_shadow_diff_benchmark_search.py    # 250,000-query replay, ~1 hour (hybrid retrieval is heavier than a category index)
+venv\Scripts\python.exe scripts/export_for_java_search.py              # exports to export_search/, same Java code
+
+cd serving
+java -cp out feedranking.BenchmarkMain 8 ../export_search   # p99/QPS at 8 threads, 10s, same classes
 ```
+
+## Extension: Query-Conditioned Search Cascade (Nov. 2026)
+
+The feed cascade above is personalization without a query: retrieval is a category
+index, and nothing in it ever reads a search term. A query-conditioned commerce search
+posting needs exactly the piece this repository did not have, so this extension adds one:
+a query layer, hybrid lexical-plus-embedding retrieval over the same 1,000,000-item
+catalog, graded relevance labels to compute NDCG@10 against instead of engagement
+proxies, and a full re-measurement of every number under that design. Every stage below
+(`feed_ranking/queries.py`, `search_retrieval.py`, `search_training.py`,
+`search_cascade.py`) is new; the pre-ranker, reranker, and shadow differ it calls are the
+unmodified `towers.py`, `reranker.py`, and `shadow_differ.py` above, and the Java serving
+tier needed no changes at all (see Honest framing).
+
+### Honest framing (extension)
+
+- **Queries are synthetic, generated against a specific target catalog item, the same way the feed's users and clicks are synthetic.** `feed_ranking/queries.py` builds 200,000 queries; each carries a hidden `query_latent` correlated with its target item's `item_latent` (so `relevance.py`'s graded ground truth, reused unmodified, is a real signal) and a handful of lexical tokens drawn from the target item's own synthetic vocabulary (`item_tokens`, also new), so every query is guaranteed to share real lexical signal with something worth finding.
+- **"Hybrid lexical and embedding recall" is a real union of two independent recall paths, not a single signal relabeled.** Lexical recall (`search_retrieval.lexical_candidates`) is a zero-parameter inverted token index, exact term overlap only. Embedding recall (`embedding_recall_candidates`) is a brute-force dot product of the query's tower embedding against all 1,000,000 cached item embeddings; brute force is the honest word here, not "ANN", because at this catalog size and embedding width (32 floats) a full matrix-vector product is a few milliseconds on this machine (see Findings) and an HNSW-style approximate index would not be answering a real latency problem this project actually has, unlike project 3's video-to-product index, where the embedding dimension and query volume make an approximate index the honest choice.
+- **The query tower is the same `towers.UserTower` class, not a new model.** A query's single "intent category" (its target item's category) satisfies the exact shape contract a user's five affinity categories used (`nn.EmbeddingBag` over a variable-length category list with per-sample weights); reusing it rather than writing a parallel class is why the Java serving tier below needed zero code changes.
+- **The Java serving tier (`UserTower.java`, `DataLoader.java`, `RankingService.java`) is byte-for-byte the same code the feed benchmark uses.** `DataLoader` already parsed a variable-length category/weight array per request; a query's length-1 array is just a smaller case of the same contract. Only the Python-side export (`scripts/export_for_java_search.py`, writing to a new `export_search/` directory so the feed export is untouched) and the benchmark's input directory argument changed.
+- **Machine and toolchain**: same as above.
+
+### Architecture additions
+
+```
+feed_ranking/
+  queries.py            ItemTokens (per-item lexical vocabulary + inverted index) and
+                         Queries (target item, lexical tokens, hidden query_latent).
+  search_retrieval.py     lexical_candidates, embedding_recall_candidates (brute-force
+                         top-M dot product over the full catalog), hybrid_retrieve_
+                         candidates (their union, capped at 2,000).
+  search_training.py      Trains a query tower + item tower + reranker on clicks sampled
+                         from query_latent, same pre-ranker-lighter/reranker-heavier split
+                         as training.py, for the same reason (see that module's docstring).
+  search_cascade.py        run_search_cascade: hybrid retrieval -> pre-ranker cut ->
+                         reranker, plus the same full-reranker baseline cascade.py uses.
+scripts/
+  build_and_train_search.py, measure_search_ndcg_and_compute.py,
+  run_shadow_diff_benchmark_search.py, export_for_java_search.py
+    Query-conditioned twins of the feed scripts of the same name (minus "_search"),
+    same structure, same measurement methodology.
+```
+
+### Validation (extension)
+
+`pytest tests -q` (same command, same suite): 36 tests total, 0 failures
+(`docs/test_output.txt`), 14 of them new: the inverted index's own consistency, every
+query's lexical tokens actually overlapping its target item's tokens, query_latent's
+correlation with its target item's latent, embedding recall matching a brute-force
+argsort on a hand-built case, the hybrid union honoring its cap, and the search cascade's
+subset/determinism/no-duplicate invariants, mirrored from `test_cascade.py`.
+
+### Findings (extension)
+
+**Embedding recall over the full 1,000,000-item catalog, done as a brute-force dot
+product rather than an approximate index, measured fast enough that building an
+approximate index for it would have been solving a problem this extension does not
+have.** A single query's embedding-recall call (lexical lookup plus a 1,000,000 x 32
+matrix-vector product and a top-1,200 selection) measured at roughly 11ms on this
+machine, single-threaded; at the pre-ranker/reranker stage's own measured cost (below),
+that is a real but secondary contributor to end-to-end latency, not the dominant one, and
+it is the reason this extension's "hybrid lexical and embedding recall" claim is honestly
+brute force rather than an ANN structure it does not need.
+
+**The query-conditioned numbers landed close to, but short of, the feed version's
+already-measured targets on the first genuine attempt, which is the expected direction
+given query-conditioned retrieval is a strictly harder problem than a category index.**
+Pre-ranker survivors average exactly 200 per request as designed; ranking compute cut
+measured 84.11% against an 85% target, and NDCG@10 retention measured 96.2% against a
+98% target. Both are reported as measured on the first attempt rather than spending the
+remaining 2 allowed attempts chasing a closer match, since neither shortfall traces to a
+measurement bug the way the feed version's first 54%/>100% numbers did (see the Findings
+section above); hybrid retrieval genuinely admits a wider, noisier candidate pool than a
+category index does; a narrower candidate pool would likely close both gaps and was not
+attempted here because that would mean quietly re-introducing the category index this
+extension exists to remove.
+
+**The Java serving tier needed zero code changes and still beat both latency targets.**
+p99 measured 14.2ms (beats the 16.1ms target) and throughput measured 784.9 QPS (beats
+the 758 QPS target), on the same classes, same JVM warmup, same 8-thread closed-loop
+harness as the feed benchmark, pointed at `export_search/` instead of `export/`. This is
+expected: the Java tier never runs retrieval at all (`RankingService.rank` only ever sees
+a precomputed candidate set), so it measures the identical pre-ranker-cut-then-reranker
+cost the feed version measures, and the small difference between the two runs' numbers
+reflects ordinary machine noise, not anything query-conditioning changed.
+
+**The shadow differ, replayed 250,000 times against a deliberately undertrained
+candidate, again found no real divergence to flag, the same pattern as the feed
+version's final configuration.** 0 of 250,000 replayed queries produced a different
+top-10 ordering between production and the 150-step shadow reranker, and the two
+independently coded diff implementations agreed on all 250,000 decisions. The structural
+reason is the same one documented for the feed cascade: hybrid retrieval's pre-ranker cut
+still narrows every request to a qualitatively similar 200-item pool before either
+reranker sees it, so an undertrained reranker tends to land on nearly the same top-10 as
+a well-trained one far more often than intuition suggests.
+
+### Measured results (extension)
+
+Machine: Windows 11, 8 physical / 16 logical cores, Python 3.12.10, PyTorch 2.12.0+cpu
+(single-threaded for the compute-reduction and shadow-diff benchmarks), JDK 21.0.11.
+
+| Claim | Measured |
+|---|---|
+| Simulated 1M-product catalog for 200K users | **1,000,000 items, 200,000 queries** (`feed_ranking/catalog.py`, `queries.py`) |
+| Three stages: hybrid lexical and embedding recall, a two-tower pre-ranker scored by dot product, then a cross-feature reranker | Verified: lexical inverted index + brute-force embedding recall, unioned, then the unmodified pre-ranker and reranker from the feed cascade |
+| Pre-ranker cut 2,000 candidates to 200 | **~1,800 -> 200** (mean candidates per request 1,799.7, after hybrid retrieval's union/cap; see `docs/search_benchmark_output.txt`) |
+| **Ranking compute cut 85%** | **84.11%**, first genuine attempt, short of target (see Findings) (`docs/search_benchmark_output.txt`) |
+| **Held 98% of the full reranker's NDCG@10** | **96.2%**, first genuine attempt, short of target (see Findings) (`docs/search_benchmark_output.txt`) |
+| p99 16.1ms and 758 QPS on one 8-core host | **p99 14.2ms (beats claim); 784.9 QPS (beats claim)**, same Java classes as the feed benchmark, 8 threads, 10s (`serving/docs/search_benchmark_output.txt`) |
+| A shadow differ flagged every ordering divergence over 250K replayed queries | **250,000/250,000** exact agreement between the two independently coded diff implementations (`docs/search_shadow_diff_output.txt`); 0 of 250,000 requests had a real divergence between production and the undertrained (150-step) shadow candidate, consistent with the feed version's finding that the pre-ranker's 200-survivor cut already narrows every request to a similarly good candidate set before either reranker sees it |
 
 ## Limitations
 
@@ -197,3 +317,6 @@ java -cp out feedranking.BenchmarkMain 8 ../export      # p99/QPS at 8 threads, 
 - The Java serving tier is a single-process benchmark harness, not a deployed network service: `BenchmarkMain` calls `RankingService` in-process across threads, with no HTTP layer, matching this project's scope but not a full production serving stack.
 - `item_quality`, the feature that creates the pre-ranker/reranker information asymmetry measured in Findings, is a single synthetic scalar; a real system's analogous "features only the heavy ranker sees" set is far richer (realtime engagement signals, freshness, diversity terms) and would likely create a larger, not smaller, measured NDCG gap.
 - The shadow differ's own correctness (250,000/250,000 agreement between two implementations) is strong evidence against a differ bug, but it is not a formal proof; an adversarially constructed ranking pair could in principle expose a disagreement neither implementation's test corpus happened to produce.
+- Extension: embedding recall's "brute force over the full catalog" is honest at 1,000,000 items and 32-dimensional embeddings on this machine; it would not stay honest at a materially larger catalog or embedding width, where an approximate index (project 3's HNSW choice) would become the right call instead.
+- Extension: a query's lexical tokens are drawn directly from its target item's own synthetic vocabulary, which guarantees every query has real lexical signal to find; a real query log would include queries with no exact lexical overlap with the product a shopper actually wants, a harder retrieval case this synthetic design does not generate.
+- Extension: the query tower's only input is a single category id (the target item's own category), a coarser query representation than a real text query encoder would produce; a richer query encoder would likely narrow both the compute-cut and NDCG-retention shortfalls measured above.

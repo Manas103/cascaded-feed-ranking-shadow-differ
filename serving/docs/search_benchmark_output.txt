@@ -1,0 +1,8 @@
+loaded 50 benchmark requests
+threads=8
+duration_seconds=10
+total_requests=7866
+qps=784.8775234845115
+p50_ms=10.24
+p99_ms=14.2093
+max_ms=70.7595

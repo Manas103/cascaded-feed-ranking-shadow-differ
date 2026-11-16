@@ -8,3 +8,5 @@ venv/
 artifacts/
 *.class
 export/
+export_search/
+serving/out/

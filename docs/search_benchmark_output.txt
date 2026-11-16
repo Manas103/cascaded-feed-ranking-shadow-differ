@@ -1,0 +1,16 @@
+{
+  "ndcg": {
+    "n_query_samples": 2000,
+    "mean_candidates_per_request": 1799.6825,
+    "mean_pre_ranker_survivors_per_request": 200.0,
+    "mean_cascade_ndcg_at_10": 0.6459043745544985,
+    "mean_baseline_full_reranker_ndcg_at_10": 0.6714182931953576,
+    "pct_of_baseline_ndcg_held": 96.2
+  },
+  "compute": {
+    "repeats": 500,
+    "mean_baseline_seconds_per_request": 0.00455993680015672,
+    "mean_cascade_seconds_per_request": 0.000724609000608325,
+    "pct_ranking_compute_cut": 84.11
+  }
+}

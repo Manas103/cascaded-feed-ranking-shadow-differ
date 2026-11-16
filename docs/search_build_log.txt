@@ -1,0 +1,5 @@
+built catalog (1000000 items) and 200000 queries in 4.6s
+trained towers in 98.8s
+trained production reranker in 266.7s
+trained shadow (undertrained) reranker in 36.5s
+saved artifacts/search_*.pt
