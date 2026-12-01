@@ -9,4 +9,5 @@ artifacts/
 *.class
 export/
 export_search/
+export_cached_user/
 serving/out/

@@ -1,0 +1,54 @@
+{
+  "headline_epoch0": {
+    "n_query_users": 2000,
+    "mean_candidates_per_request": 2000.0,
+    "mean_pre_ranker_survivors_per_request": 200.0,
+    "mean_cascade_ndcg_at_10": 0.6700975308084339,
+    "mean_baseline_full_reranker_ndcg_at_10": 0.6841560528827341,
+    "pct_of_baseline_ndcg_held": 97.95,
+    "mean_baseline_seconds_per_request": 0.003948738400018556,
+    "mean_cascade_seconds_per_request": 0.000631554400008099,
+    "pct_ranking_compute_cut": 84.01
+  },
+  "staleness": {
+    "n_query_users": 500,
+    "epochs": [
+      {
+        "epoch": 1,
+        "stale_cache_ndcg_at_10": 0.675621353485845,
+        "fresh_recompute_ndcg_at_10": 0.6838151867447366,
+        "pct_of_fresh_held_by_stale": 98.8
+      },
+      {
+        "epoch": 2,
+        "stale_cache_ndcg_at_10": 0.67003836572045,
+        "fresh_recompute_ndcg_at_10": 0.6738055137718341,
+        "pct_of_fresh_held_by_stale": 99.44
+      },
+      {
+        "epoch": 4,
+        "stale_cache_ndcg_at_10": 0.6628235500492197,
+        "fresh_recompute_ndcg_at_10": 0.6620699326504309,
+        "pct_of_fresh_held_by_stale": 100.11
+      },
+      {
+        "epoch": 8,
+        "stale_cache_ndcg_at_10": 0.649172180223087,
+        "fresh_recompute_ndcg_at_10": 0.6508082798039171,
+        "pct_of_fresh_held_by_stale": 99.75
+      },
+      {
+        "epoch": 16,
+        "stale_cache_ndcg_at_10": 0.5993130000461285,
+        "fresh_recompute_ndcg_at_10": 0.6180151551048385,
+        "pct_of_fresh_held_by_stale": 96.97
+      },
+      {
+        "epoch": 24,
+        "stale_cache_ndcg_at_10": 0.591857819299627,
+        "fresh_recompute_ndcg_at_10": 0.5871119079929707,
+        "pct_of_fresh_held_by_stale": 100.81
+      }
+    ]
+  }
+}

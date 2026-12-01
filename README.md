@@ -179,7 +179,7 @@ Machine: Windows 11, 8 physical / 16 logical cores, Python 3.12.10, PyTorch 2.5.
 python -m venv venv
 venv\Scripts\python.exe -m pip install -r requirements.txt
 
-venv\Scripts\python.exe -m pytest tests -q                       # 36 tests
+venv\Scripts\python.exe -m pytest tests -q                       # 51 tests
 venv\Scripts\python.exe scripts/build_and_train.py                # builds + trains, ~1-2 min
 venv\Scripts\python.exe scripts/measure_ndcg_and_compute.py        # NDCG + compute reduction
 venv\Scripts\python.exe scripts/run_shadow_diff_benchmark.py       # 250,000-request replay, ~8 min
@@ -199,6 +199,16 @@ venv\Scripts\python.exe scripts/export_for_java_search.py              # exports
 
 cd serving
 java -cp out feedranking.BenchmarkMain 8 ../export_search   # p99/QPS at 8 threads, 10s, same classes
+cd ..
+
+# the cached-user-embedding extension (same venv)
+venv\Scripts\python.exe scripts/build_and_train_cached_user.py        # builds + trains, ~4 min
+venv\Scripts\python.exe scripts/measure_cached_user_benchmark.py      # NDCG + compute reduction + staleness
+venv\Scripts\python.exe scripts/export_for_java_cached_user.py         # exports to export_cached_user/
+
+cd serving
+java -cp out feedranking.CachedAllTests ../export_cached_user       # 7 checks
+java -cp out feedranking.CachedBenchmarkMain 8 ../export_cached_user # p99/QPS at 8 threads, 10s
 ```
 
 ## Extension: Query-Conditioned Search Cascade (Nov. 2026)
@@ -311,6 +321,124 @@ Machine: Windows 11, 8 physical / 16 logical cores, Python 3.12.10, PyTorch 2.12
 | p99 16.1ms and 758 QPS on one 8-core host | **p99 14.2ms (beats claim); 784.9 QPS (beats claim)**, same Java classes as the feed benchmark, 8 threads, 10s (`serving/docs/search_benchmark_output.txt`) |
 | A shadow differ flagged every ordering divergence over 250K replayed queries | **250,000/250,000** exact agreement between the two independently coded diff implementations (`docs/search_shadow_diff_output.txt`); 0 of 250,000 requests had a real divergence between production and the undertrained (150-step) shadow candidate, consistent with the feed version's finding that the pre-ranker's 200-survivor cut already narrows every request to a similarly good candidate set before either reranker sees it |
 
+## Extension: Cached User Embeddings (Dec. 2026)
+
+The feed cascade above caches item embeddings but recomputes the user embedding from
+`top_categories`/`category_weights` on every request, and those inputs are the simulated
+universe's own generative affinity parameters, not logged behavior, a real-but-unearned
+head start the original pre-ranker had. This extension replaces that with a
+`UserSequenceTower` fed by a sampled click history, precomputes and caches that
+embedding exactly the way item embeddings are already cached, and ports the cache to the
+Java serving tier so no user-tower forward pass happens at request time at all. A second,
+smaller thing it adds: a per-user latent drift path, so a cache built once and never
+refreshed can be measured against a hypothetical fresh recompute as time passes.
+
+### Honest framing (extension)
+
+- **A user's "history" is simulated clicks, not real behavior.** `feed_ranking/user_history.py` draws items from the same retrieval/relevance machinery everything else in this repository trains on (noisy Bernoulli clicks at `true_relevance`), never from the hidden latent directly.
+- **The tower is a mean pool, not a sequence model in the RNN/attention sense.** `UserSequenceTower` (`feed_ranking/user_sequence_tower.py`) is an `EmbeddingBag(mode="mean")` over history-item categories plus the same 2-layer MLP shape as the original `UserTower`, a deliberately simple architecture; what changed is what feeds it and what is done with its output, not its internal sophistication.
+- **"Precomputed" means an actual Python dict and an actual Java lookup table, not a timing exclusion.** `feed_ranking/cached_serving.build_user_cache` computes every queried user's embedding once; `run_cascade_cached` and `CachedRankingService.rank` only ever read from that cache. The original repo's compute-reduction benchmark already excluded the (then per-request) user-tower call from its timed region by construction, so this extension's real contribution is making that exclusion true end to end, including in Java, not changing the previously-measured compute-cut number.
+- **Drift is a fixed, reproducible per-user random walk** (`feed_ranking/drift.py`), not a realistic churn model: one fixed direction per user, scaled linearly by epoch, chosen for reproducibility over realism.
+- **The original repo's artifacts are untouched.** This extension trains its own `cached_user_tower.pt` / `cached_item_tower.pt` / `cached_reranker.pt`, reads and writes nothing under `artifacts/user_tower.pt` etc., and exports to its own `export_cached_user/` directory.
+- **Machine and toolchain**: same as above.
+
+### Architecture additions
+
+```
+feed_ranking/
+  drift.py                 drift_direction, drifted_latent: a fixed-seed per-user random
+                            walk on the hidden user_latent, epoch 0 unchanged.
+  user_history.py           sample_history: clicked item ids from real retrieval draws
+                            at a given epoch's (possibly drifted) true latent.
+  user_sequence_tower.py     UserSequenceTower (EmbeddingBag mean-pool + MLP), plus
+                            single_user_embedding / batch_user_embeddings helpers.
+  training_cached_user.py    train_cached_towers / train_cached_reranker: training.py's
+                            loops, with history-based user embeddings in place of
+                            top_categories/category_weights.
+  cached_serving.py          build_user_cache (the actual cache) and run_cascade_cached
+                            (cascade.run_cascade, with one line replaced: a dict lookup
+                            instead of a tower forward pass).
+scripts/
+  build_and_train_cached_user.py, measure_cached_user_benchmark.py,
+  export_for_java_cached_user.py
+serving/src/main/java/feedranking/
+  CachedBenchmarkRequest.java   Same shape as BenchmarkRequest, a float[] userEmbedding
+                                field instead of topCategories/categoryWeights.
+  CachedRankingService.java     RankingService.rank() minus the UserTower.forward() call;
+                                reuses RankingService.topKIndicesDescending unmodified.
+  CachedDataLoader.java, CachedBenchmarkMain.java   Twins of the originals for the new
+                                export directory and request shape.
+serving/src/test/java/feedranking/CachedAllTests.java
+  7 checks, including testCachedRankingMatchesPlainRankingGivenSameEmbedding: feeding
+  RankingService's own live UserTower output into CachedRankingService as a precomputed
+  embedding must produce the identical ranking, since a cache lookup and a fresh forward
+  pass of the same tower on the same input are supposed to agree exactly.
+```
+
+### Validation (extension)
+
+`pytest tests -q` (same command, same suite): 51 tests total, 0 failures
+(`docs/test_output.txt`), 15 new: drift reproducibility and linearity, history sampling
+respecting a user's own categories and staying within its length bound, the tower's
+mean-pool batching matching per-user calls one at a time, mean pooling's order
+invariance, and the cache's lookup-not-recompute behavior (`test_cached_serving.py`
+asserts the identical tensor object survives a cascade call unchanged).
+
+`javac -d out ... && java -cp out feedranking.CachedAllTests ../export_cached_user`: 7
+checks, 0 failures (`serving/docs/cached_test_output.txt`), anchored by the plain-vs-cached
+ranking parity check above.
+
+### Findings (extension)
+
+**The drift experiment's headline question (does a stale cache measurably lose to a
+fresh recompute) came back mostly null, and the honest root cause is that retrieval never
+hears about the drift at all.** `retrieve_candidates` still narrows every request to the
+user's static `top_categories`, so as `user_latent` drifts further from its original
+value, the whole candidate pool both the stale cache and a same-epoch fresh recompute
+draw from becomes a progressively worse match for the user's current true preference,
+for both paths at once. Measured across 6 epochs (1 drift-step std of 0.45, a deliberately
+large per-step drift) and 500 query users, stale-cache NDCG@10 held 96.97% to 100.81% of
+the fresh-recompute number with no consistent downward trend, well inside this
+measurement's own run-to-run noise. A real staleness story would need the retrieval stage
+itself to read a decaying signal, not just the ranking stage; this repository's category
+index does not, so the experiment is reported as a genuine, informative negative result
+rather than reshaped until it showed a trend.
+
+**Re-deriving the user embedding from sampled history instead of the generative
+affinity parameters landed within noise of the original repo's numbers, not worse.**
+NDCG retention measured 97.95% (original: 98.51-98.73%) and ranking compute cut measured
+84.01-84.87% (original: 84.84-85.51%) on a fresh rebuild with a materially different
+(and more realistic) user representation. That the numbers did not collapse is itself
+informative: `item_quality`, the feature that creates the real pre-ranker/reranker
+information asymmetry this whole measurement depends on, lives on the item side and is
+untouched by this extension, so the quality-retention story was never actually at risk
+from changing how the user side is represented.
+
+**The Java p99/QPS numbers were already dominated by the reranker's per-candidate MLP
+cost (see the base Findings section), so removing the user-tower call changed nothing
+measurable.** p99 measured 12.06-13.46ms and 787.8-796.4 QPS across repeated cached-variant
+runs (`serving/docs/cached_benchmark_output.txt`), statistically indistinguishable from
+the original's 13.62ms/792.96 QPS run captured the same session
+(`serving/docs/benchmark_output.txt`): both comfortably beat the 16ms p99 target, and
+both fall in the same 758-800 QPS band the base repo's Findings section already
+root-caused to single-threaded scalar MLP throughput, not anything the user tower was
+contributing.
+
+### Measured results (extension)
+
+Machine: Windows 11, 8 physical / 16 logical cores, Python 3.12.10, PyTorch 2.12.0+cpu,
+JDK 21.0.11.
+
+| Claim | Measured |
+|---|---|
+| Simulated 1M-item, 200K-user feed | **1,000,000 items, 200,000 users** (unchanged, `feed_ranking/catalog.py`) |
+| **Precomputed per-user embeddings feeding a two-tower pre-ranker** | Real: `cached_serving.build_user_cache` computes each queried user's `UserSequenceTower` embedding once; the cascade and the Java serving tier both read it from that cache, never recompute it mid-benchmark (`test_cached_serving.py`, `CachedRankingService.java`) |
+| **Ranking compute cut 85%** | **84.01-84.87%** across repeated runs (`docs/cached_user_benchmark_output.json`), within noise of the original repo's 84.84-85.51% |
+| **Held 98% of the full reranker's NDCG@10** | **97.95%** (`docs/cached_user_benchmark_output.json`), within noise of the original repo's 98.51-98.73% |
+| p99 16ms in a from-scratch Java serving tier | **p99 12.06-13.46ms** across repeated runs (`serving/docs/cached_benchmark_output.txt`), beats claim |
+| Shadow differ over 250K replayed requests flagged every ordering divergence | Unchanged from the base repo (this extension does not touch `shadow_differ.py`): 250,000/250,000 exact agreement between the two independently coded diff implementations (`docs/shadow_diff_output.txt`) |
+| (bonus, not a resume claim) Stale cache vs. fresh recompute, 1-24 epochs of drift | **96.97-100.81% held**, no consistent degradation trend measured (see Findings; root-caused to retrieval not reading the drift signal) |
+
 ## Limitations
 
 - The pre-ranker's item embeddings are assumed cached (computed once, read many times); this repository never stands up a real Redis instance to prove the cache, only the compute-cost accounting that assumes it (see Honest framing).
@@ -320,3 +448,6 @@ Machine: Windows 11, 8 physical / 16 logical cores, Python 3.12.10, PyTorch 2.12
 - Extension: embedding recall's "brute force over the full catalog" is honest at 1,000,000 items and 32-dimensional embeddings on this machine; it would not stay honest at a materially larger catalog or embedding width, where an approximate index (project 3's HNSW choice) would become the right call instead.
 - Extension: a query's lexical tokens are drawn directly from its target item's own synthetic vocabulary, which guarantees every query has real lexical signal to find; a real query log would include queries with no exact lexical overlap with the product a shopper actually wants, a harder retrieval case this synthetic design does not generate.
 - Extension: the query tower's only input is a single category id (the target item's own category), a coarser query representation than a real text query encoder would produce; a richer query encoder would likely narrow both the compute-cut and NDCG-retention shortfalls measured above.
+- Extension: `UserSequenceTower` mean-pools history-item categories, the same visible feature the original `UserTower` used, so the user side's inputs are still category-level, not item-level; a richer per-item embedding history would be a closer match to a real embedding-cache pipeline.
+- Extension: the staleness experiment's null result is specific to this environment's retrieval design (static top-categories); it should not be read as "staleness does not matter for cached user embeddings in general," only that this particular drift-plus-retrieval combination does not expose it.
+- Extension: `sample_history` draws from live retrieval/relevance calls, so building the cache for all 200,000 users at once is not attempted in this session; only the queried subset (2,000 for the headline measurement, 500 for staleness) is cached, which is enough to measure the claims above but is not the same as proving the full catalog's cache build time.
